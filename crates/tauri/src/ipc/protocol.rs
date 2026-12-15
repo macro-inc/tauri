@@ -59,7 +59,34 @@ fn handler<R: Runtime>(manager: Arc<AppManager<R>>, off_thread: bool) -> UriSche
 
     let manager = manager.clone();
     let label = label.to_owned();
-    let job: Job = Box::new(move || handle_request(&manager, &label, request, responder, true));
+    // Keep a way to answer the request if handling it panics, so the page's
+    // fetch fails instead of waiting forever.
+    let slot = Arc::new(std::sync::Mutex::new(Some(responder)));
+    let responder = crate::UriSchemeResponder(Box::new({
+      let slot = slot.clone();
+      move |response| {
+        if let Some(responder) = take_responder(&slot) {
+          responder.respond(response);
+        }
+      }
+    }));
+    let job: Job = Box::new(move || {
+      let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_request(&manager, &label, request, responder, true)
+      }));
+      if handled.is_err() {
+        log::error!("an IPC request panicked on the IPC worker thread");
+        if let Some(responder) = take_responder(&slot) {
+          responder.respond(cors(
+            http::Response::builder()
+              .status(StatusCode::INTERNAL_SERVER_ERROR)
+              .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
+              .body("the IPC request panicked".as_bytes().into())
+              .unwrap(),
+          ));
+        }
+      }
+    });
     // The worker outlives the handler, but never drop a request if it is gone.
     if let Err(job) = queue.run(job) {
       job();
@@ -68,6 +95,24 @@ fn handler<R: Runtime>(manager: Arc<AppManager<R>>, off_thread: bool) -> UriSche
 }
 
 type Job = Box<dyn FnOnce() + Send>;
+
+type ResponderSlot = std::sync::Mutex<Option<crate::UriSchemeResponder>>;
+
+fn take_responder(slot: &ResponderSlot) -> Option<crate::UriSchemeResponder> {
+  slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Lets the page read the response of a request it made from another origin.
+fn cors(mut response: http::Response<Cow<'static, [u8]>>) -> http::Response<Cow<'static, [u8]>> {
+  response
+    .headers_mut()
+    .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+  response.headers_mut().insert(
+    ACCESS_CONTROL_EXPOSE_HEADERS,
+    HeaderValue::from_static(TAURI_RESPONSE_HEADER_NAME),
+  );
+  response
+}
 
 /// One worker thread that runs jobs one at a time, in the order they were sent.
 /// IPC requests must reach their handlers in the order the page sent them, so
@@ -84,10 +129,7 @@ impl SerialQueue {
       .name("tauri-ipc".into())
       .spawn(move || {
         for job in receiver {
-          // A panicking request must not stop IPC for the rest of the app.
-          if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-            log::error!("an IPC request panicked on the IPC worker thread");
-          }
+          job();
         }
       });
     match spawned {
@@ -120,15 +162,8 @@ fn handle_request<R: Runtime>(
   )
   .entered();
 
-  let respond = move |mut response: http::Response<Cow<'static, [u8]>>| {
-    response
-      .headers_mut()
-      .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    response.headers_mut().insert(
-      ACCESS_CONTROL_EXPOSE_HEADERS,
-      HeaderValue::from_static(TAURI_RESPONSE_HEADER_NAME),
-    );
-    responder.respond(response);
+  let respond = move |response: http::Response<Cow<'static, [u8]>>| {
+    responder.respond(cors(response));
   };
 
   match *request.method() {
@@ -153,6 +188,8 @@ fn handle_request<R: Runtime>(
             // thread must not run on another thread.
             let main_thread_webview = webview.clone();
             let dispatch = move || {
+              #[cfg(feature = "tracing")]
+              let _handle_span = request_span.clone().entered();
               webview.on_message(
                 request,
                 Box::new(move |_webview, _cmd, response, _callback, _error| {
@@ -800,8 +837,29 @@ mod tests {
       let statuses = (0..count)
         .map(|_| rx.recv_timeout(std::time::Duration::from_secs(30)))
         .collect::<Vec<_>>();
+
+      // A body that does not parse is answered by the thread that parsed it.
+      let (tx, rx) = mpsc::channel();
+      let mut malformed = ipc_request(json!({}));
+      *malformed.body_mut() = b"{ not json".to_vec();
+      handler(
+        "main",
+        malformed,
+        crate::UriSchemeResponder(Box::new(move |response| {
+          let thread = std::thread::current();
+          tx.send((
+            response.status(),
+            thread.id(),
+            thread.name().map(str::to_owned),
+          ))
+          .unwrap();
+        })),
+      );
+      let malformed = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+      let caller = std::thread::current().id();
+
       webview.close().unwrap();
-      statuses
+      (statuses, malformed, caller)
     });
     let mut sender = None;
     app.run(move |_, event| {
@@ -809,12 +867,17 @@ mod tests {
         sender = Some(std::thread::spawn(send.take().unwrap()));
       }
       if let crate::RunEvent::ExitRequested { .. } = event {
-        let statuses = sender.take().unwrap().join().unwrap();
+        let (statuses, (malformed_status, parser, parser_name), caller) =
+          sender.take().unwrap().join().unwrap();
         assert!(
           statuses
             .iter()
             .all(|status| matches!(status, Ok(StatusCode::OK)))
         );
+        assert_eq!(malformed_status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_ne!(parser, caller);
+        assert_ne!(parser, main_thread);
+        assert_eq!(parser_name.as_deref(), Some("tauri-ipc"));
       }
     });
 
