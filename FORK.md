@@ -18,6 +18,13 @@ were consolidated before rebasing with `jj`.
   concurrency permit; it does not bound queue waiting time.
   Keep upstream's short cache lock sections and request-body handling rather
   than the old async implementation.
+- **IPC requests off the iOS main thread:** WKWebView starts custom-scheme
+  tasks on the main thread, where `ipc::protocol::get` parsed the whole JSON
+  body (about 100 ms for a 32 MB body at Mac speed) before dispatching it. On
+  iOS the handler now sends each POST to one serial `tauri-ipc` worker thread,
+  which parses and dispatches it there, in arrival order. Synchronous commands
+  therefore run on that thread on iOS, as they already run off the main thread
+  on Android. Other platforms keep handling requests inline.
 - **Bundler test serialization:** retain serialization of tests that mutate the
   GitHub mirror environment variable; upstream still mutates it in parallel.
 - **Development setup:** retain the Nix flake, editor configuration, and ignore

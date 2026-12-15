@@ -36,150 +36,221 @@ pub fn message_handler<R: Runtime>(
 }
 
 pub fn get<R: Runtime>(manager: Arc<AppManager<R>>) -> UriSchemeProtocolHandler {
-  Box::new(move |label, request, responder| {
-    #[cfg(feature = "tracing")]
-    let span = tracing::trace_span!(
-      "ipc::request",
-      kind = "custom-protocol",
-      request = tracing::field::Empty
-    )
-    .entered();
+  // WKWebView starts every custom-scheme task on the main thread, so parsing a
+  // large JSON body there blocks touch handling and rendering.
+  handler(manager, cfg!(target_os = "ios"))
+}
 
-    let respond = move |mut response: http::Response<Cow<'static, [u8]>>| {
-      response
-        .headers_mut()
-        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-      response.headers_mut().insert(
-        ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(TAURI_RESPONSE_HEADER_NAME),
-      );
-      responder.respond(response);
+/// The IPC protocol handler. With `off_thread`, POST requests are parsed and
+/// dispatched on one serial worker thread, in the order they arrived, instead
+/// of on the thread that received them.
+fn handler<R: Runtime>(manager: Arc<AppManager<R>>, off_thread: bool) -> UriSchemeProtocolHandler {
+  let queue = if off_thread {
+    SerialQueue::spawn()
+  } else {
+    None
+  };
+
+  Box::new(move |label, request, responder| {
+    let Some(queue) = queue.as_ref().filter(|_| request.method() == Method::POST) else {
+      return handle_request(&manager, label, request, responder);
     };
 
-    match *request.method() {
-      Method::POST => {
-        if let Some(webview) = manager.get_webview(label) {
-          match parse_invoke_request(&manager, request) {
-            Ok(request) => {
-              #[cfg(feature = "tracing")]
-              span.record(
-                "request",
-                match &request.body {
-                  super::InvokeBody::Json(j) => serde_json::to_string(j).unwrap(),
-                  super::InvokeBody::Raw(b) => serde_json::to_string(b).unwrap(),
-                },
-              );
-              #[cfg(feature = "tracing")]
-              let request_span = tracing::trace_span!("ipc::request::handle", cmd = request.cmd);
-
-              webview.on_message(
-                request,
-                Box::new(move |_webview, _cmd, response, _callback, _error| {
-                  #[cfg(feature = "tracing")]
-                  let _respond_span = tracing::trace_span!(
-                    parent: &request_span,
-                    "ipc::request::respond"
-                  )
-                  .entered();
-
-                  #[cfg(feature = "tracing")]
-                  let response_span = match &response {
-                    InvokeResponse::Ok(InvokeResponseBody::Json(v)) => tracing::trace_span!(
-                      "ipc::request::response",
-                      response = v,
-                      mime_type = tracing::field::Empty
-                    )
-                    .entered(),
-                    InvokeResponse::Ok(InvokeResponseBody::Raw(v)) => tracing::trace_span!(
-                      "ipc::request::response",
-                      response = format!("{v:?}"),
-                      mime_type = tracing::field::Empty
-                    )
-                    .entered(),
-                    InvokeResponse::Err(e) => tracing::trace_span!(
-                      "ipc::request::response",
-                      error = format!("{e:?}"),
-                      mime_type = tracing::field::Empty
-                    )
-                    .entered(),
-                  };
-
-                  let response_header = match &response {
-                    InvokeResponse::Ok(_) => TAURI_RESPONSE_HEADER_OK,
-                    InvokeResponse::Err(_) => TAURI_RESPONSE_HEADER_ERROR,
-                  };
-
-                  let (mut response, mime_type) = match response {
-                    InvokeResponse::Ok(InvokeResponseBody::Json(v)) => (
-                      http::Response::new(v.into_bytes().into()),
-                      mime::APPLICATION_JSON,
-                    ),
-                    InvokeResponse::Ok(InvokeResponseBody::Raw(v)) => (
-                      http::Response::new(v.into()),
-                      mime::APPLICATION_OCTET_STREAM,
-                    ),
-                    InvokeResponse::Err(e) => (
-                      http::Response::new(serde_json::to_vec(&e.0).unwrap().into()),
-                      mime::APPLICATION_JSON,
-                    ),
-                  };
-
-                  response
-                    .headers_mut()
-                    .insert(TAURI_RESPONSE_HEADER_NAME, response_header.parse().unwrap());
-
-                  #[cfg(feature = "tracing")]
-                  response_span.record("mime_type", mime_type.essence_str());
-
-                  response.headers_mut().insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_str(mime_type.essence_str()).unwrap(),
-                  );
-
-                  respond(response);
-                }),
-              );
-            }
-            Err(e) => {
-              respond(
-                http::Response::builder()
-                  .status(StatusCode::INTERNAL_SERVER_ERROR)
-                  .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
-                  .body(e.into_bytes().into())
-                  .unwrap(),
-              );
-            }
-          }
-        } else {
-          respond(
-            http::Response::builder()
-              .status(StatusCode::INTERNAL_SERVER_ERROR)
-              .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
-              .body("failed to acquire webview reference".as_bytes().into())
-              .unwrap(),
-          );
-        }
-      }
-
-      Method::OPTIONS => {
-        let mut r = http::Response::new(Vec::new().into());
-        r.headers_mut()
-          .insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
-
-        respond(r);
-      }
-
-      _ => {
-        let mut r = http::Response::new("only POST and OPTIONS are allowed".as_bytes().into());
-        *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
-        r.headers_mut().insert(
-          CONTENT_TYPE,
-          HeaderValue::from_str(mime::TEXT_PLAIN.essence_str()).unwrap(),
-        );
-        respond(r);
-      }
+    let manager = manager.clone();
+    let label = label.to_owned();
+    let job: Job = Box::new(move || handle_request(&manager, &label, request, responder));
+    // The worker outlives the handler, but never drop a request if it is gone.
+    if let Err(job) = queue.run(job) {
+      job();
     }
   })
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// One worker thread that runs jobs one at a time, in the order they were sent.
+/// IPC requests must reach their handlers in the order the page sent them, so
+/// this is a single thread, not a pool.
+struct SerialQueue(std::sync::mpsc::Sender<Job>);
+
+impl SerialQueue {
+  /// Starts the worker; `None` if the thread could not be spawned. The thread
+  /// exits when the queue is dropped.
+  fn spawn() -> Option<Self> {
+    let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+    let spawned = std::thread::Builder::new()
+      .name("tauri-ipc".into())
+      .spawn(move || {
+        for job in receiver {
+          // A panicking command must not stop IPC for the rest of the app.
+          if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+            log::error!("an IPC request panicked on the IPC worker thread");
+          }
+        }
+      });
+    match spawned {
+      Ok(_) => Some(Self(sender)),
+      Err(_e) => {
+        log::error!("failed to spawn the IPC worker thread: {_e}");
+        None
+      }
+    }
+  }
+
+  /// Queues `job`, or hands it back if the worker has stopped.
+  fn run(&self, job: Job) -> Result<(), Job> {
+    self.0.send(job).map_err(|e| e.0)
+  }
+}
+
+fn handle_request<R: Runtime>(
+  manager: &AppManager<R>,
+  label: &str,
+  request: http::Request<Vec<u8>>,
+  responder: crate::UriSchemeResponder,
+) {
+  #[cfg(feature = "tracing")]
+  let span = tracing::trace_span!(
+    "ipc::request",
+    kind = "custom-protocol",
+    request = tracing::field::Empty
+  )
+  .entered();
+
+  let respond = move |mut response: http::Response<Cow<'static, [u8]>>| {
+    response
+      .headers_mut()
+      .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    response.headers_mut().insert(
+      ACCESS_CONTROL_EXPOSE_HEADERS,
+      HeaderValue::from_static(TAURI_RESPONSE_HEADER_NAME),
+    );
+    responder.respond(response);
+  };
+
+  match *request.method() {
+    Method::POST => {
+      if let Some(webview) = manager.get_webview(label) {
+        match parse_invoke_request(manager, request) {
+          Ok(request) => {
+            #[cfg(feature = "tracing")]
+            span.record(
+              "request",
+              match &request.body {
+                super::InvokeBody::Json(j) => serde_json::to_string(j).unwrap(),
+                super::InvokeBody::Raw(b) => serde_json::to_string(b).unwrap(),
+              },
+            );
+            #[cfg(feature = "tracing")]
+            let request_span = tracing::trace_span!("ipc::request::handle", cmd = request.cmd);
+
+            webview.on_message(
+              request,
+              Box::new(move |_webview, _cmd, response, _callback, _error| {
+                #[cfg(feature = "tracing")]
+                let _respond_span = tracing::trace_span!(
+                  parent: &request_span,
+                  "ipc::request::respond"
+                )
+                .entered();
+
+                #[cfg(feature = "tracing")]
+                let response_span = match &response {
+                  InvokeResponse::Ok(InvokeResponseBody::Json(v)) => tracing::trace_span!(
+                    "ipc::request::response",
+                    response = v,
+                    mime_type = tracing::field::Empty
+                  )
+                  .entered(),
+                  InvokeResponse::Ok(InvokeResponseBody::Raw(v)) => tracing::trace_span!(
+                    "ipc::request::response",
+                    response = format!("{v:?}"),
+                    mime_type = tracing::field::Empty
+                  )
+                  .entered(),
+                  InvokeResponse::Err(e) => tracing::trace_span!(
+                    "ipc::request::response",
+                    error = format!("{e:?}"),
+                    mime_type = tracing::field::Empty
+                  )
+                  .entered(),
+                };
+
+                let response_header = match &response {
+                  InvokeResponse::Ok(_) => TAURI_RESPONSE_HEADER_OK,
+                  InvokeResponse::Err(_) => TAURI_RESPONSE_HEADER_ERROR,
+                };
+
+                let (mut response, mime_type) = match response {
+                  InvokeResponse::Ok(InvokeResponseBody::Json(v)) => (
+                    http::Response::new(v.into_bytes().into()),
+                    mime::APPLICATION_JSON,
+                  ),
+                  InvokeResponse::Ok(InvokeResponseBody::Raw(v)) => (
+                    http::Response::new(v.into()),
+                    mime::APPLICATION_OCTET_STREAM,
+                  ),
+                  InvokeResponse::Err(e) => (
+                    http::Response::new(serde_json::to_vec(&e.0).unwrap().into()),
+                    mime::APPLICATION_JSON,
+                  ),
+                };
+
+                response
+                  .headers_mut()
+                  .insert(TAURI_RESPONSE_HEADER_NAME, response_header.parse().unwrap());
+
+                #[cfg(feature = "tracing")]
+                response_span.record("mime_type", mime_type.essence_str());
+
+                response.headers_mut().insert(
+                  CONTENT_TYPE,
+                  HeaderValue::from_str(mime_type.essence_str()).unwrap(),
+                );
+
+                respond(response);
+              }),
+            );
+          }
+          Err(e) => {
+            respond(
+              http::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
+                .body(e.into_bytes().into())
+                .unwrap(),
+            );
+          }
+        }
+      } else {
+        respond(
+          http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
+            .body("failed to acquire webview reference".as_bytes().into())
+            .unwrap(),
+        );
+      }
+    }
+
+    Method::OPTIONS => {
+      let mut r = http::Response::new(Vec::new().into());
+      r.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+
+      respond(r);
+    }
+
+    _ => {
+      let mut r = http::Response::new("only POST and OPTIONS are allowed".as_bytes().into());
+      *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+      r.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(mime::TEXT_PLAIN.essence_str()).unwrap(),
+      );
+      respond(r);
+    }
+  }
 }
 
 fn handle_ipc_message<R: Runtime>(request: Request<String>, manager: &AppManager<R>, label: &str) {
@@ -640,6 +711,117 @@ mod tests {
 
     assert_eq!(invoke_request.headers, headers);
     assert_eq!(invoke_request.body, InvokeBody::Json(body));
+  }
+
+  #[test]
+  fn off_thread_handler_dispatches_in_order_on_one_worker() {
+    use std::sync::{Mutex, mpsc};
+
+    let ran = Arc::new(Mutex::new(Vec::<(u64, Option<String>)>::new()));
+    let ran_ = ran.clone();
+    let app = crate::test::mock_builder()
+      .invoke_handler(move |invoke| {
+        let n = match invoke.message.payload() {
+          InvokeBody::Json(body) => body["n"].as_u64().unwrap(),
+          InvokeBody::Raw(_) => panic!("expected a JSON body"),
+        };
+        let thread = std::thread::current().name().map(str::to_owned);
+        ran_.lock().unwrap().push((n, thread));
+        invoke.resolver.resolve(n);
+        true
+      })
+      .build(crate::test::mock_context(crate::test::noop_assets()))
+      .unwrap();
+    let _webview = crate::WebviewWindowBuilder::new(&app, "main", Default::default())
+      .build()
+      .unwrap();
+
+    let handler = super::handler(app.handle().manager.clone(), true);
+    let (tx, rx) = mpsc::channel();
+    let count = 50u64;
+    for n in 0..count {
+      let request = Request::builder()
+        .method(Method::POST)
+        .uri("ipc://localhost/record")
+        .header(CONTENT_TYPE, mime::APPLICATION_JSON.as_ref())
+        .header(TAURI_INVOKE_KEY_HEADER_NAME, crate::test::INVOKE_KEY)
+        .header(TAURI_CALLBACK_HEADER_NAME, "1")
+        .header(TAURI_ERROR_HEADER_NAME, "2")
+        .header(ORIGIN, "tauri://localhost");
+      // A large body ahead of small ones must not let them overtake it.
+      let body = if n == 0 {
+        json!({ "n": n, "pad": "x".repeat(8 * 1024 * 1024) })
+      } else {
+        json!({ "n": n })
+      };
+      let tx = tx.clone();
+      handler(
+        "main",
+        request.body(serde_json::to_vec(&body).unwrap()).unwrap(),
+        crate::UriSchemeResponder(Box::new(move |response| {
+          tx.send(response.status()).unwrap();
+        })),
+      );
+    }
+
+    for _ in 0..count {
+      let status = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("every request gets a response");
+      assert_eq!(status, StatusCode::OK);
+    }
+    let ran = ran.lock().unwrap();
+    assert_eq!(
+      ran.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+      (0..count).collect::<Vec<_>>()
+    );
+    assert!(
+      ran
+        .iter()
+        .all(|(_, thread)| thread.as_deref() == Some("tauri-ipc"))
+    );
+  }
+
+  #[test]
+  fn on_thread_handler_dispatches_on_the_calling_thread() {
+    use std::sync::{Mutex, mpsc};
+
+    let ran = Arc::new(Mutex::new(Vec::<std::thread::ThreadId>::new()));
+    let ran_ = ran.clone();
+    let app = crate::test::mock_builder()
+      .invoke_handler(move |invoke| {
+        ran_.lock().unwrap().push(std::thread::current().id());
+        invoke.resolver.resolve(());
+        true
+      })
+      .build(crate::test::mock_context(crate::test::noop_assets()))
+      .unwrap();
+    let _webview = crate::WebviewWindowBuilder::new(&app, "main", Default::default())
+      .build()
+      .unwrap();
+
+    let handler = super::handler(app.handle().manager.clone(), false);
+    let (tx, rx) = mpsc::channel();
+    let request = Request::builder()
+      .method(Method::POST)
+      .uri("ipc://localhost/record")
+      .header(CONTENT_TYPE, mime::APPLICATION_JSON.as_ref())
+      .header(TAURI_INVOKE_KEY_HEADER_NAME, crate::test::INVOKE_KEY)
+      .header(TAURI_CALLBACK_HEADER_NAME, "1")
+      .header(TAURI_ERROR_HEADER_NAME, "2")
+      .header(ORIGIN, "tauri://localhost")
+      .body(b"{}".to_vec())
+      .unwrap();
+    handler(
+      "main",
+      request,
+      crate::UriSchemeResponder(Box::new(move |response| {
+        tx.send(response.status()).unwrap();
+      })),
+    );
+
+    assert_eq!(rx.recv().unwrap(), StatusCode::OK);
+    assert_eq!(*ran.lock().unwrap(), vec![std::thread::current().id()]);
   }
 
   #[test]
