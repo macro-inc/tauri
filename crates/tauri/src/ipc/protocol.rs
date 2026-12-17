@@ -36,42 +36,222 @@ pub fn message_handler<R: Runtime>(
 }
 
 pub fn get<R: Runtime>(manager: Arc<AppManager<R>>) -> UriSchemeProtocolHandler {
-  Box::new(move |label, request, responder| {
-    #[cfg(feature = "tracing")]
-    let span = tracing::trace_span!(
-      "ipc::request",
-      kind = "custom-protocol",
-      request = tracing::field::Empty
-    )
-    .entered();
+  // WKWebView starts every custom-scheme task on the main thread, so parsing a
+  // large JSON body there blocks touch handling and rendering.
+  #[cfg(target_os = "ios")]
+  return handler(manager, Some(MainThread::Gcd));
+  #[cfg(not(target_os = "ios"))]
+  handler(manager, None)
+}
 
-    let respond = move |mut response: http::Response<Cow<'static, [u8]>>| {
-      response
-        .headers_mut()
-        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-      response.headers_mut().insert(
-        ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(TAURI_RESPONSE_HEADER_NAME),
-      );
-      responder.respond(response);
+/// The IPC protocol handler. With a [`MainThread`], each POST request is parsed
+/// on one serial worker thread per webview, in the order the requests arrived,
+/// and its command is then dispatched on the main thread, where it would have
+/// run without the worker. Without one, requests are parsed and dispatched
+/// where they arrive.
+fn handler<R: Runtime>(
+  manager: Arc<AppManager<R>>,
+  main_thread: Option<MainThread>,
+) -> UriSchemeProtocolHandler {
+  let worker = main_thread.and_then(|main_thread| Some((SerialQueue::spawn()?, main_thread)));
+
+  Box::new(move |label, request, responder| {
+    let Some((queue, main_thread)) = worker.as_ref().filter(|_| request.method() == Method::POST)
+    else {
+      return handle_request(&manager, label, request, responder, None);
     };
 
-    match *request.method() {
-      Method::POST => {
-        if let Some(webview) = manager.get_webview(label) {
-          match parse_invoke_request(&manager, request) {
-            Ok(request) => {
-              #[cfg(feature = "tracing")]
-              span.record(
-                "request",
-                match &request.body {
-                  super::InvokeBody::Json(j) => serde_json::to_string(j).unwrap(),
-                  super::InvokeBody::Raw(b) => serde_json::to_string(b).unwrap(),
-                },
-              );
-              #[cfg(feature = "tracing")]
-              let request_span = tracing::trace_span!("ipc::request::handle", cmd = request.cmd);
+    let manager = manager.clone();
+    let label = label.to_owned();
+    let main_thread = *main_thread;
+    let responder = answer_on_drop(responder);
+    let job: Job =
+      Box::new(move || handle_request(&manager, &label, request, responder, Some(main_thread)));
+    // The worker outlives the handler, but never drop a request if it is gone.
+    if let Err(job) = queue.run(job) {
+      job();
+    }
+  })
+}
 
+/// How the IPC worker hands a parsed request to the main thread.
+#[derive(Clone, Copy)]
+enum MainThread {
+  /// The GCD main queue. It is serial, and the main run loop drains it in every
+  /// mode. Tasks posted to the event loop instead (`run_on_main_thread`) run
+  /// only in the default mode on iOS, so they wait while a scroll view tracks
+  /// a touch or decelerates.
+  #[cfg(target_os = "ios")]
+  Gcd,
+  /// The runtime's event loop, so tests can use the mock runtime.
+  #[cfg(test)]
+  EventLoop,
+}
+
+impl MainThread {
+  /// Queues `task` to run on the main thread after the tasks queued before it.
+  #[cfg_attr(not(any(target_os = "ios", test)), allow(unused_variables))]
+  fn run<R: Runtime>(self, webview: &crate::Webview<R>, task: Job) -> crate::Result<()> {
+    match self {
+      #[cfg(target_os = "ios")]
+      Self::Gcd => {
+        let _ = webview;
+        dispatch2::DispatchQueue::main().exec_async(task);
+        Ok(())
+      }
+      #[cfg(test)]
+      Self::EventLoop => webview.run_on_main_thread(task),
+    }
+  }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Wraps `responder` so that a request dropped without an answer (its handling
+/// panicked, or its command never reached the main thread) gets a 500, and the
+/// page's fetch fails instead of waiting forever.
+fn answer_on_drop(responder: crate::UriSchemeResponder) -> crate::UriSchemeResponder {
+  struct Unanswered(Option<crate::UriSchemeResponder>);
+
+  impl Drop for Unanswered {
+    fn drop(&mut self) {
+      if let Some(responder) = self.0.take() {
+        log::error!("an IPC request was dropped without an answer");
+        responder.respond(cors(
+          http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
+            .body(
+              "the IPC request was dropped without an answer"
+                .as_bytes()
+                .into(),
+            )
+            .unwrap(),
+        ));
+      }
+    }
+  }
+
+  let mut unanswered = Unanswered(Some(responder));
+  crate::UriSchemeResponder(Box::new(move |response| {
+    if let Some(responder) = unanswered.0.take() {
+      responder.respond(response);
+    }
+  }))
+}
+
+/// Lets the page read the response of a request it made from another origin.
+fn cors(mut response: http::Response<Cow<'static, [u8]>>) -> http::Response<Cow<'static, [u8]>> {
+  response
+    .headers_mut()
+    .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+  response.headers_mut().insert(
+    ACCESS_CONTROL_EXPOSE_HEADERS,
+    HeaderValue::from_static(TAURI_RESPONSE_HEADER_NAME),
+  );
+  response
+}
+
+/// One worker thread that runs jobs one at a time, in the order they were sent.
+/// IPC requests must reach their handlers in the order the page sent them, so
+/// this is a single thread, not a pool: the worker queues each command for the
+/// main thread before it parses the next request.
+struct SerialQueue(std::sync::mpsc::Sender<Job>);
+
+impl SerialQueue {
+  /// Starts the worker; `None` if the thread could not be spawned. The thread
+  /// exits when the queue is dropped.
+  fn spawn() -> Option<Self> {
+    let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+    let spawned = std::thread::Builder::new()
+      .name("tauri-ipc".into())
+      .spawn(move || {
+        // The page waits on this thread, as it did on the main thread.
+        #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+        unsafe {
+          libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        }
+        for job in receiver {
+          let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+          // Release the Objective-C objects each request creates as it goes.
+          #[cfg(target_vendor = "apple")]
+          let ran = objc2::rc::autoreleasepool(|_| run());
+          #[cfg(not(target_vendor = "apple"))]
+          let ran = run();
+          // The panic dropped the request's responder, which answered it.
+          if ran.is_err() {
+            log::error!("an IPC request panicked on the IPC worker thread");
+          }
+        }
+      });
+    match spawned {
+      Ok(_) => Some(Self(sender)),
+      Err(_e) => {
+        log::error!("failed to spawn the IPC worker thread: {_e}");
+        None
+      }
+    }
+  }
+
+  /// Queues `job`, or hands it back if the worker has stopped.
+  fn run(&self, job: Job) -> Result<(), Job> {
+    self.0.send(job).map_err(|e| e.0)
+  }
+}
+
+fn handle_request<R: Runtime>(
+  manager: &AppManager<R>,
+  label: &str,
+  request: http::Request<Vec<u8>>,
+  responder: crate::UriSchemeResponder,
+  main_thread: Option<MainThread>,
+) {
+  #[cfg(feature = "tracing")]
+  let span = tracing::trace_span!(
+    "ipc::request",
+    kind = "custom-protocol",
+    request = tracing::field::Empty
+  )
+  .entered();
+
+  let respond = move |response: http::Response<Cow<'static, [u8]>>| {
+    responder.respond(cors(response));
+  };
+
+  match *request.method() {
+    Method::POST => {
+      if let Some(webview) = manager.get_webview(label) {
+        match parse_invoke_request(manager, request) {
+          Ok(request) => {
+            #[cfg(feature = "tracing")]
+            span.record(
+              "request",
+              match &request.body {
+                super::InvokeBody::Json(j) => serde_json::to_string(j).unwrap(),
+                super::InvokeBody::Raw(b) => serde_json::to_string(b).unwrap(),
+              },
+            );
+            #[cfg(feature = "tracing")]
+            let request_span = tracing::trace_span!("ipc::request::handle", cmd = request.cmd);
+
+            // Dispatch where the request would have been handled without the
+            // worker: the main thread holds the plugin store lock while it handles
+            // events, so a synchronous plugin command that waits for the main
+            // thread must not run on another thread.
+            let main_thread_webview = webview.clone();
+            let dispatch = move || {
+              #[cfg(feature = "tracing")]
+              let _handle_span = request_span.clone().entered();
+              // The webview may have closed while the request waited; dropping
+              // the request answers it (see `answer_on_drop`).
+              if main_thread.is_some()
+                && crate::sealed::ManagerBase::manager(&webview)
+                  .get_webview(webview.label())
+                  .is_none()
+              {
+                log::warn!("dropped an IPC request for a webview that has closed");
+                return;
+              }
               webview.on_message(
                 request,
                 Box::new(move |_webview, _cmd, response, _callback, _error| {
@@ -139,47 +319,57 @@ pub fn get<R: Runtime>(manager: Arc<AppManager<R>>) -> UriSchemeProtocolHandler 
                   respond(response);
                 }),
               );
-            }
-            Err(e) => {
-              respond(
-                http::Response::builder()
-                  .status(StatusCode::INTERNAL_SERVER_ERROR)
-                  .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
-                  .body(e.into_bytes().into())
-                  .unwrap(),
-              );
+            };
+
+            match main_thread {
+              None => dispatch(),
+              Some(main_thread) => {
+                // On failure the request is dropped, which answers it.
+                if let Err(_e) = main_thread.run(&main_thread_webview, Box::new(dispatch)) {
+                  log::error!("failed to dispatch an IPC request to the main thread: {_e}");
+                }
+              }
             }
           }
-        } else {
-          respond(
-            http::Response::builder()
-              .status(StatusCode::INTERNAL_SERVER_ERROR)
-              .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
-              .body("failed to acquire webview reference".as_bytes().into())
-              .unwrap(),
-          );
+          Err(e) => {
+            respond(
+              http::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
+                .body(e.into_bytes().into())
+                .unwrap(),
+            );
+          }
         }
-      }
-
-      Method::OPTIONS => {
-        let mut r = http::Response::new(Vec::new().into());
-        r.headers_mut()
-          .insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
-
-        respond(r);
-      }
-
-      _ => {
-        let mut r = http::Response::new("only POST and OPTIONS are allowed".as_bytes().into());
-        *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
-        r.headers_mut().insert(
-          CONTENT_TYPE,
-          HeaderValue::from_str(mime::TEXT_PLAIN.essence_str()).unwrap(),
+      } else {
+        respond(
+          http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(CONTENT_TYPE, mime::TEXT_PLAIN.essence_str())
+            .body("failed to acquire webview reference".as_bytes().into())
+            .unwrap(),
         );
-        respond(r);
       }
     }
-  })
+
+    Method::OPTIONS => {
+      let mut r = http::Response::new(Vec::new().into());
+      r.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+
+      respond(r);
+    }
+
+    _ => {
+      let mut r = http::Response::new("only POST and OPTIONS are allowed".as_bytes().into());
+      *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+      r.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(mime::TEXT_PLAIN.essence_str()).unwrap(),
+      );
+      respond(r);
+    }
+  }
 }
 
 fn handle_ipc_message<R: Runtime>(request: Request<String>, manager: &AppManager<R>, label: &str) {
@@ -640,6 +830,307 @@ mod tests {
 
     assert_eq!(invoke_request.headers, headers);
     assert_eq!(invoke_request.body, InvokeBody::Json(body));
+  }
+
+  /// The origin of the app's own pages, which may call app commands.
+  const LOCAL_ORIGIN: &str = if cfg!(any(windows, target_os = "android")) {
+    "http://tauri.localhost"
+  } else {
+    "tauri://localhost"
+  };
+
+  /// Whether `response` carries a command's result rather than its error.
+  fn succeeded(response: &http::Response<Cow<'static, [u8]>>) -> bool {
+    response.status() == StatusCode::OK
+      && response
+        .headers()
+        .get(TAURI_RESPONSE_HEADER_NAME)
+        .is_some_and(|value| value == TAURI_RESPONSE_HEADER_OK)
+  }
+
+  fn ipc_request(body: serde_json::Value) -> http::Request<Vec<u8>> {
+    Request::builder()
+      .method(Method::POST)
+      .uri("ipc://localhost/record")
+      .header(CONTENT_TYPE, mime::APPLICATION_JSON.as_ref())
+      .header(TAURI_INVOKE_KEY_HEADER_NAME, crate::test::INVOKE_KEY)
+      .header(TAURI_CALLBACK_HEADER_NAME, "1")
+      .header(TAURI_ERROR_HEADER_NAME, "2")
+      .header(ORIGIN, LOCAL_ORIGIN)
+      .body(serde_json::to_vec(&body).unwrap())
+      .unwrap()
+  }
+
+  /// Each handled request's `n` and the thread its command ran on.
+  type Ran = Arc<std::sync::Mutex<Vec<(u64, std::thread::ThreadId)>>>;
+
+  /// An app whose one command records each request in [`Ran`] and answers `n`.
+  fn recording_app() -> (crate::App<crate::test::MockRuntime>, Ran) {
+    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ran_ = ran.clone();
+    let app = crate::test::mock_builder()
+      .invoke_handler(move |invoke| {
+        let n = match invoke.message.payload() {
+          InvokeBody::Json(body) => body["n"].as_u64().unwrap(),
+          InvokeBody::Raw(_) => panic!("expected a JSON body"),
+        };
+        ran_.lock().unwrap().push((n, std::thread::current().id()));
+        invoke.resolver.resolve(n);
+        true
+      })
+      .build(crate::test::mock_context(crate::test::noop_assets()))
+      .unwrap();
+    (app, ran)
+  }
+
+  /// Runs `send` on another thread while the mock event loop runs on this one,
+  /// and returns its result. The webview closes when `send` returns or panics,
+  /// which ends the event loop, so a failure in `send` fails the test instead
+  /// of hanging it.
+  fn while_running<T: Send + 'static>(
+    app: crate::App<crate::test::MockRuntime>,
+    send: impl FnOnce() -> T + Send + 'static,
+  ) -> T {
+    struct CloseOnDrop(crate::WebviewWindow<crate::test::MockRuntime>);
+    impl Drop for CloseOnDrop {
+      fn drop(&mut self) {
+        let _ = self.0.close();
+      }
+    }
+
+    let webview = crate::WebviewWindowBuilder::new(&app, "main", Default::default())
+      .build()
+      .unwrap();
+    let mut send = Some(move || {
+      let _close = CloseOnDrop(webview);
+      send()
+    });
+    let mut sender = None;
+    let result = Arc::new(std::sync::Mutex::new(None));
+    let result_ = result.clone();
+    app.run(move |_, event| {
+      if let crate::RunEvent::Ready = event {
+        sender = Some(std::thread::spawn(send.take().unwrap()));
+      }
+      if let crate::RunEvent::ExitRequested { .. } = event {
+        if let Some(sender) = sender.take() {
+          *result_.lock().unwrap() = Some(sender.join());
+        }
+      }
+    });
+    let result = result
+      .lock()
+      .unwrap()
+      .take()
+      .expect("the sender thread ran");
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+  }
+
+  /// What a responder saw: the status, the `n` a command answered with (if it
+  /// succeeded), and the thread it answered on.
+  #[derive(Debug)]
+  struct Answer {
+    status: StatusCode,
+    n: Option<u64>,
+    thread: std::thread::ThreadId,
+    thread_name: Option<String>,
+    cors: bool,
+  }
+
+  fn answer_to(tx: std::sync::mpsc::Sender<Answer>) -> crate::UriSchemeResponder {
+    crate::UriSchemeResponder(Box::new(move |response| {
+      let thread = std::thread::current();
+      let _ = tx.send(Answer {
+        status: response.status(),
+        n: succeeded(&response)
+          .then(|| serde_json::from_slice(response.body()).ok())
+          .flatten(),
+        thread: thread.id(),
+        thread_name: thread.name().map(str::to_owned),
+        cors: response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
+      });
+    }))
+  }
+
+  fn recv(rx: &std::sync::mpsc::Receiver<Answer>) -> Answer {
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+      .expect("the request was answered")
+  }
+
+  #[test]
+  fn off_thread_handler_dispatches_in_order_on_the_main_thread() {
+    use std::sync::mpsc;
+
+    let (app, ran) = recording_app();
+    let handler = super::handler(
+      app.handle().manager.clone(),
+      Some(super::MainThread::EventLoop),
+    );
+    // The mock event loop handles one message a second.
+    let count = 5u64;
+    let main_thread = std::thread::current().id();
+
+    // Requests arrive on another thread while the event loop runs on this one.
+    let (caller, answers, malformed, options, unknown_webview, wrong_key) =
+      while_running(app, move || {
+        let (tx, rx) = mpsc::channel();
+        for n in 0..count {
+          // A large body ahead of small ones must not let them overtake it.
+          let body = if n == 0 {
+            json!({ "n": n, "pad": vec!["x"; 1 << 20] })
+          } else {
+            json!({ "n": n })
+          };
+          handler("main", ipc_request(body), answer_to(tx.clone()));
+        }
+        let answers = (0..count).map(|_| recv(&rx)).collect::<Vec<_>>();
+
+        // A body that does not parse is answered by the thread that parsed it.
+        let mut request = ipc_request(json!({}));
+        *request.body_mut() = b"{ not json".to_vec();
+        handler("main", request, answer_to(tx.clone()));
+        let malformed = recv(&rx);
+
+        // A preflight is answered where it arrives.
+        let request = Request::builder()
+          .method(Method::OPTIONS)
+          .uri("ipc://localhost/record")
+          .body(Vec::new())
+          .unwrap();
+        handler("main", request, answer_to(tx.clone()));
+        let options = recv(&rx);
+
+        // A request for a webview that does not exist.
+        handler(
+          "missing",
+          ipc_request(json!({ "n": 100 })),
+          answer_to(tx.clone()),
+        );
+        let unknown_webview = recv(&rx);
+
+        // A request the webview refuses without answering (a wrong invoke key)
+        // is answered when it is dropped, exactly once.
+        let mut request = ipc_request(json!({ "n": 101 }));
+        request
+          .headers_mut()
+          .insert(TAURI_INVOKE_KEY_HEADER_NAME, "wrong".parse().unwrap());
+        handler("main", request, answer_to(tx.clone()));
+        let wrong_key = recv(&rx);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_err());
+
+        (
+          std::thread::current().id(),
+          answers,
+          malformed,
+          options,
+          unknown_webview,
+          wrong_key,
+        )
+      });
+
+    // Every command succeeded, and the answers came back in order.
+    assert_eq!(
+      answers.iter().map(|a| a.n).collect::<Vec<_>>(),
+      (0..count).map(Some).collect::<Vec<_>>()
+    );
+    assert!(answers.iter().all(|a| a.cors));
+    let ran = ran.lock().unwrap();
+    assert_eq!(
+      ran.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+      (0..count).collect::<Vec<_>>()
+    );
+    assert!(ran.iter().all(|(_, thread)| *thread == main_thread));
+
+    assert_eq!(malformed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_ne!(malformed.thread, caller);
+    assert_ne!(malformed.thread, main_thread);
+    assert_eq!(malformed.thread_name.as_deref(), Some("tauri-ipc"));
+    assert!(malformed.cors);
+
+    assert_eq!(options.status, StatusCode::OK);
+    assert_eq!(options.thread, caller);
+
+    assert_eq!(unknown_webview.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(wrong_key.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(wrong_key.cors);
+    assert_eq!(ran.len(), count as usize);
+  }
+
+  #[test]
+  fn on_thread_handler_dispatches_on_the_calling_thread() {
+    use std::sync::mpsc;
+
+    let (app, ran) = recording_app();
+    let handler = super::handler(app.handle().manager.clone(), None);
+    let (caller, answer) = while_running(app, move || {
+      let (tx, rx) = mpsc::channel();
+      handler("main", ipc_request(json!({ "n": 7 })), answer_to(tx));
+      (std::thread::current().id(), recv(&rx))
+    });
+
+    assert_eq!(answer.n, Some(7));
+    assert_eq!(answer.thread, caller);
+    assert_eq!(*ran.lock().unwrap(), vec![(7, caller)]);
+  }
+
+  #[test]
+  fn answer_on_drop_answers_exactly_once() {
+    use std::sync::mpsc;
+
+    // Dropped without an answer: one 500.
+    let (tx, rx) = mpsc::channel();
+    drop(super::answer_on_drop(answer_to(tx)));
+    assert_eq!(recv(&rx).status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(rx.try_recv().is_err());
+
+    // Answered: that answer only.
+    let (tx, rx) = mpsc::channel();
+    super::answer_on_drop(answer_to(tx)).respond(http::Response::new(b"1".to_vec()));
+    assert_eq!(recv(&rx).status, StatusCode::OK);
+    assert!(rx.try_recv().is_err());
+
+    // Dropped by a panic: one 500.
+    let (tx, rx) = mpsc::channel();
+    let responder = super::answer_on_drop(answer_to(tx));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+      let _responder = responder;
+      panic!("handling the request failed");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(recv(&rx).status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(rx.try_recv().is_err());
+  }
+
+  #[test]
+  fn serial_queue_answers_a_panicking_job_and_keeps_running() {
+    use std::sync::mpsc;
+
+    let queue = super::SerialQueue::spawn().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let responder = super::answer_on_drop(answer_to(tx.clone()));
+    assert!(
+      queue
+        .run(Box::new(move || {
+          let _responder = responder;
+          panic!("parsing the request failed");
+        }))
+        .is_ok()
+    );
+    let responder = super::answer_on_drop(answer_to(tx));
+    assert!(
+      queue
+        .run(Box::new(
+          move || responder.respond(http::Response::new(b"2".to_vec()))
+        ))
+        .is_ok()
+    );
+
+    let first = recv(&rx);
+    assert_eq!(first.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(first.thread_name.as_deref(), Some("tauri-ipc"));
+    let second = recv(&rx);
+    assert_eq!(second.status, StatusCode::OK);
+    assert_eq!(second.thread, first.thread);
   }
 
   #[test]

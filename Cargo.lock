@@ -8886,6 +8886,7 @@ dependencies = [
  "cookie",
  "data-url",
  "dirs 7.0.0",
+ "dispatch2",
  "dunce",
  "embed_plist",
  "getrandom 0.3.4",
