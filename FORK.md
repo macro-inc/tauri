@@ -21,14 +21,18 @@ were consolidated before rebasing with `jj`.
 - **IPC request parsing off the iOS main thread:** WKWebView starts
   custom-scheme tasks on the main thread, where `ipc::protocol::get` parsed the
   whole JSON body (about 100 ms for a 32 MB body at Mac speed) before
-  dispatching it. On iOS the handler now sends each POST to one serial
-  `tauri-ipc` worker thread, which parses it and then queues its dispatch
-  (`Webview::on_message`) on the main thread, so commands still reach their
-  handlers on the main thread, in arrival order. Dispatching on the worker
-  instead would hold the plugin store lock off the main thread, which the main
-  thread takes for every event: a synchronous plugin command that waits for
-  the main thread would deadlock. Other platforms keep handling requests
-  inline.
+  dispatching it. On iOS the handler now sends each POST to a serial
+  `tauri-ipc` worker thread (one per webview), which parses it and then queues
+  its dispatch (`Webview::on_message`) on the GCD main queue, so commands still
+  reach their handlers on the main thread, in arrival order. The GCD main queue
+  runs in every run loop mode; `run_on_main_thread` does not, since tao's iOS
+  event loop handles its tasks only in the default mode, so commands queued
+  there waited for any scroll to stop. Dispatching on the worker instead would
+  hold the plugin store lock off the main thread, which the main thread takes
+  for every event: a synchronous plugin command that waits for the main thread
+  would deadlock. A worker-handled request that is dropped unanswered (a panic,
+  a closed webview, a refused invoke key) gets a 500 so the page's fetch fails
+  instead of hanging. Other platforms keep handling requests inline.
 - **Bundler test serialization:** retain serialization of tests that mutate the
   GitHub mirror environment variable; upstream still mutates it in parallel.
 - **Development setup:** retain the Nix flake, editor configuration, and ignore
