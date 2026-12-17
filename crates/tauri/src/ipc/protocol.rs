@@ -767,6 +767,22 @@ mod tests {
     assert_eq!(invoke_request.body, InvokeBody::Json(body));
   }
 
+  /// The origin of the app's own pages, which may call app commands.
+  const LOCAL_ORIGIN: &str = if cfg!(any(windows, target_os = "android")) {
+    "http://tauri.localhost"
+  } else {
+    "tauri://localhost"
+  };
+
+  /// Whether `response` carries a command's result rather than its error.
+  fn succeeded(response: &http::Response<Cow<'static, [u8]>>) -> bool {
+    response.status() == StatusCode::OK
+      && response
+        .headers()
+        .get(TAURI_RESPONSE_HEADER_NAME)
+        .is_some_and(|value| value == TAURI_RESPONSE_HEADER_OK)
+  }
+
   fn ipc_request(body: serde_json::Value) -> http::Request<Vec<u8>> {
     Request::builder()
       .method(Method::POST)
@@ -775,7 +791,7 @@ mod tests {
       .header(TAURI_INVOKE_KEY_HEADER_NAME, crate::test::INVOKE_KEY)
       .header(TAURI_CALLBACK_HEADER_NAME, "1")
       .header(TAURI_ERROR_HEADER_NAME, "2")
-      .header(ORIGIN, "tauri://localhost")
+      .header(ORIGIN, LOCAL_ORIGIN)
       .body(serde_json::to_vec(&body).unwrap())
       .unwrap()
   }
@@ -830,7 +846,7 @@ mod tests {
           "main",
           ipc_request(body),
           crate::UriSchemeResponder(Box::new(move |response| {
-            tx.send(response.status()).unwrap();
+            tx.send(succeeded(&response)).unwrap();
           })),
         );
       }
@@ -872,7 +888,7 @@ mod tests {
         assert!(
           statuses
             .iter()
-            .all(|status| matches!(status, Ok(StatusCode::OK)))
+            .all(|succeeded| matches!(succeeded, Ok(true)))
         );
         assert_eq!(malformed_status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_ne!(parser, caller);
@@ -904,7 +920,7 @@ mod tests {
         "main",
         ipc_request(json!({ "n": 7 })),
         crate::UriSchemeResponder(Box::new(move |response| {
-          tx.send(response.status()).unwrap();
+          tx.send(succeeded(&response)).unwrap();
         })),
       );
       std::thread::current().id()
@@ -912,7 +928,7 @@ mod tests {
     .join()
     .unwrap();
 
-    assert_eq!(rx.recv().unwrap(), StatusCode::OK);
+    assert!(rx.recv().unwrap());
     assert_eq!(*ran.lock().unwrap(), vec![(7, caller)]);
   }
 
